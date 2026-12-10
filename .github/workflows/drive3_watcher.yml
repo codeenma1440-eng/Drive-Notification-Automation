@@ -27,6 +27,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Run drive watcher
+        timeout-minutes: 20
         env:
           GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
@@ -35,6 +36,7 @@ jobs:
         run: python check_drive.py drive3
 
       - name: Save manifest
+        if: always()
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
@@ -45,4 +47,4 @@ jobs:
             git pull --rebase origin "$GITHUB_REF_NAME" && git push && exit 0
             sleep $((RANDOM % 8 + 2))
           done
-          echo "push failed" && exit 1v
+          echo "push failed" && exit 1
