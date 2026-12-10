@@ -36,7 +36,11 @@ SKIP_FOLDERS = {
 }
 
 SCAN_WORKERS = 8          # parallel Drive API requests inside one scan
-TELEGRAM_GAP = 1.1        # seconds between messages (Telegram: ~1 msg/s per chat)
+TELEGRAM_GAP = 3.1        # seconds between messages (Telegram groups allow ~20 msgs/min)
+RUN_BUDGET_SEC = int(os.environ.get('RUN_BUDGET_SEC', 14 * 60))  # stop sending after this; rest goes to next run
+BURST_THRESHOLD = 20      # more changes than this in one run -> one summary message per folder
+MAX_LISTED = 10           # file names listed inside a summary message
+CHECKPOINT_EVERY = 5      # write the manifest to disk every N messages
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 
 # ═══════════════════════════════════════════════════════════════════
@@ -83,35 +87,35 @@ def esc(s):
         s = s.replace(ch, '\\' + ch)
     return s
 
-# ── Telegram (retries on 429 / network errors; returns True only if delivered) ──
-def send_telegram(msg):
+# ── Telegram ───────────────────────────────────────────────────────
+# Returns: 'ok' | 'skip' (message itself rejected) | 'fatal' (bad token/chat) | 'retry' (transient failure)
+def send_telegram(msg, plain=False):
+    payload = {'chat_id': TELEGRAM_CHAT_ID, 'text': msg, 'disable_web_page_preview': True}
+    if not plain:
+        payload['parse_mode'] = 'MarkdownV2'
     for attempt in range(5):
         try:
-            r = requests.post(
-                f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage',
-                json={
-                    'chat_id': TELEGRAM_CHAT_ID,
-                    'text': msg,
-                    'parse_mode': 'MarkdownV2',
-                    'disable_web_page_preview': True,
-                },
-                timeout=20,
-            )
+            r = requests.post(f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage',
+                              json=payload, timeout=20)
             if r.status_code == 200:
-                return True
+                return 'ok'
             if r.status_code == 429:
                 wait = r.json().get('parameters', {}).get('retry_after', 5)
                 print(f"Telegram 429, waiting {wait}s")
                 time.sleep(wait + 1)
                 continue
-            if 400 <= r.status_code < 500:
-                print(f"Telegram rejected message ({r.status_code}): {r.text}")
-                return False
+            body = r.text.lower()
+            if r.status_code in (401, 403, 404) or (r.status_code == 400 and 'chat not found' in body):
+                print(f"Telegram config error ({r.status_code}): {r.text}")
+                return 'fatal'
+            if r.status_code == 400:
+                print(f"Telegram rejected message (400): {r.text}")
+                return 'skip'
             print(f"Telegram {r.status_code}, retrying")
         except requests.RequestException as e:
             print(f"Telegram exception: {e}")
         time.sleep(2 * (attempt + 1))
-    return False
+    return 'retry'
 
 # ── Formatting helpers ─────────────────────────────────────────────
 MIME_LABELS = {
@@ -268,36 +272,98 @@ print(f"Changes found: {sum(n['kind']=='new_file' for n in notifications)} new f
       f"{sum(n['kind']=='folder' for n in notifications)} new folders, "
       f"{sum(n['kind']=='modified' for n in notifications)} modified")
 
-# ── Notify (oldest first) ──────────────────────────────────────────
-notifications.sort(key=lambda n: n['time'])
-drive_esc = esc(DRIVE_NAME)
-sent = failed = 0
-for n in notifications:
-    time_esc = esc(fmt_time(n['time']))
-    head = f"📁 *Drive Notifier* — _{drive_esc}_\n━━━━━━━━━━━━━━━\n"
-    if n['kind'] == 'folder':
-        msg = head + f"📂 *New Folder Created*\n\n{format_path(n['path'], new_name=n['name'], is_new_folder=True)}\n\n🕐 {time_esc}"
-    else:
-        title = '🆕 *New File Uploaded*' if n['kind'] == 'new_file' else '✏️ *File Modified*'
-        msg = (head + f"{title}\n\n{format_path(n['path'])}\n\n"
-               f"📄 `{esc(n['name'])}`\n🗂 {esc(fmt_type(n['mime'], n['name']))}\n🕐 {time_esc}")
-    if send_telegram(msg):
-        sent += 1
-        print(f"Notified [{n['kind']}]: {n['name']}")
-        time.sleep(TELEGRAM_GAP)
-    else:
-        failed += 1
-        print(f"FAILED [{n['kind']}]: {n['name']} — will retry next run")
-        # leave the item in its OLD state so the next run detects it again
-        if n['id'] in old:
-            new_manifest[n['id']] = old[n['id']]
-        else:
-            new_manifest.pop(n['id'], None)
+# ── Manifest writer (atomic) ───────────────────────────────────────
+def write_manifest():
+    os.makedirs('manifests', exist_ok=True)
+    tmp = MANIFEST_FILE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(new_manifest, f, separators=(',', ':'), sort_keys=True)
+    os.replace(tmp, MANIFEST_FILE)
 
-# ── Save manifest (atomic) ─────────────────────────────────────────
-os.makedirs('manifests', exist_ok=True)
-tmp = MANIFEST_FILE + '.tmp'
-with open(tmp, 'w') as f:
-    json.dump(new_manifest, f, separators=(',', ':'), sort_keys=True)
-os.replace(tmp, MANIFEST_FILE)
-print(f"Done in {time.time()-t0:.0f}s | notified {sent} | failed {failed}")
+# Items that need a message start in their OLD state. An item is only recorded as
+# "seen" after its message is delivered, so a killed/crashed/slow run never
+# repeats messages that were already sent, and never loses ones that were not.
+for n in notifications:
+    if n['id'] in old:
+        new_manifest[n['id']] = old[n['id']]
+    else:
+        new_manifest.pop(n['id'], None)
+
+# ── Build messages (oldest first; big bursts become one summary per folder) ──
+notifications.sort(key=lambda n: n['time'])
+if len(notifications) <= BURST_THRESHOLD:
+    units = [[n] for n in notifications]
+else:
+    groups = {}
+    for n in notifications:
+        groups.setdefault((n['kind'], tuple(n['path'])), []).append(n)
+    units = list(groups.values())
+print(f"{len(notifications)} change(s) -> {len(units)} message(s)")
+
+drive_esc = esc(DRIVE_NAME)
+KIND_TEXT = {
+    'new_file': ('🆕', 'new files uploaded'),
+    'modified': ('✏️', 'files modified'),
+    'folder':   ('📂', 'new folders created'),
+}
+
+def render(u):
+    n0 = u[0]
+    head = f"📁 *Drive Notifier* — _{drive_esc}_\n━━━━━━━━━━━━━━━\n"
+    if len(u) == 1:
+        time_esc = esc(fmt_time(n0['time']))
+        if n0['kind'] == 'folder':
+            return head + f"📂 *New Folder Created*\n\n{format_path(n0['path'], new_name=n0['name'], is_new_folder=True)}\n\n🕐 {time_esc}"
+        title = '🆕 *New File Uploaded*' if n0['kind'] == 'new_file' else '✏️ *File Modified*'
+        return (head + f"{title}\n\n{format_path(n0['path'])}\n\n"
+                f"📄 `{esc(n0['name'])}`\n🗂 {esc(fmt_type(n0['mime'], n0['name']))}\n🕐 {time_esc}")
+    icon, label = KIND_TEXT[n0['kind']]
+    lines = [f"{'📂' if n0['kind']=='folder' else '📄'} `{esc(n['name'])}`" for n in u[:MAX_LISTED]]
+    if len(u) > MAX_LISTED:
+        lines.append(esc(f"… and {len(u) - MAX_LISTED} more"))
+    latest = esc(fmt_time(max(n['time'] for n in u)))
+    return (head + f"{icon} *{len(u)} {label}*\n\n{format_path(n0['path'])}\n\n"
+            + "\n".join(lines) + f"\n\n🕐 {latest}")
+
+def render_plain(u):
+    kind_label = KIND_TEXT[u[0]['kind']][1]
+    names = ", ".join(n['name'] for n in u[:MAX_LISTED])
+    return f"Drive Notifier - {DRIVE_NAME}\n{len(u)} {kind_label}\n{' > '.join(u[0]['path'])}\n{names}"
+
+# ── Send ───────────────────────────────────────────────────────────
+sent = skipped = handled_items = 0
+stop_reason = None
+for i, u in enumerate(units):
+    if time.time() - t0 > RUN_BUDGET_SEC:
+        stop_reason = 'time budget reached'
+        break
+    status = send_telegram(render(u))
+    if status == 'skip':                       # malformed for MarkdownV2 -> plain text fallback
+        status = send_telegram(render_plain(u), plain=True)
+        if status == 'skip':
+            skipped += 1
+            status = 'ok'                      # cannot ever be sent; do not retry forever
+            print(f"SKIPPED unsendable message: {u[0]['name']}")
+        elif status == 'ok':
+            sent += 1
+    elif status == 'ok':
+        sent += 1
+    if status == 'ok':
+        for n in u:
+            new_manifest[n['id']] = seen[n['id']]['modified']
+        handled_items += len(u)
+        print(f"Notified [{u[0]['kind']}] x{len(u)}: {u[0]['name']}")
+        if (i + 1) % CHECKPOINT_EVERY == 0:
+            write_manifest()
+        time.sleep(TELEGRAM_GAP)
+    else:                                      # 'fatal' or 'retry' -> stop; unsent items stay pending
+        stop_reason = 'Telegram config error' if status == 'fatal' else 'Telegram unavailable'
+        break
+
+write_manifest()
+pending = len(notifications) - handled_items
+print(f"Done in {time.time()-t0:.0f}s | messages sent {sent} | items done {handled_items} | pending for next run {pending}")
+if stop_reason:
+    print(f"STOPPED EARLY: {stop_reason}. Progress is saved; {pending} item(s) will be sent on later runs.")
+if stop_reason == 'Telegram config error':
+    sys.exit(1)
