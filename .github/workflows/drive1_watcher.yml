@@ -27,6 +27,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Run drive watcher
+        timeout-minutes: 20
         env:
           GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
@@ -35,6 +36,7 @@ jobs:
         run: python check_drive.py drive1
 
       - name: Save manifest
+        if: always()
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
